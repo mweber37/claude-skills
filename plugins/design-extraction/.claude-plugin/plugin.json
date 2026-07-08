@@ -1,0 +1,9 @@
+{
+  "name": "design-extraction",
+  "version": "1.0.0",
+  "description": "Extrahiert Design-Tokens (Farben, Fonts, Hintergrundgrafiken, Assets) aus WordPress-/Page-Builder-Seiten (Elementor, Divi, theme.json) via curl + grep auf die generierten CSS-Dateien.",
+  "author": {
+    "name": "Michael Weber",
+    "email": "hello@michaelweber.co"
+  }
+}

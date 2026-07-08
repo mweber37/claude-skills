@@ -1,0 +1,14 @@
+{
+  "name": "mweber37-skills",
+  "owner": {
+    "name": "Michael Weber",
+    "email": "hello@michaelweber.co"
+  },
+  "plugins": [
+    {
+      "name": "design-extraction",
+      "source": "./plugins/design-extraction",
+      "description": "Extrahiert Design-Tokens (Farben, Fonts, Hintergrundgrafiken, Assets) aus WordPress-/Page-Builder-Seiten (Elementor, Divi, theme.json) via curl + grep auf die generierten CSS-Dateien."
+    }
+  ]
+}
