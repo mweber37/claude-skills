@@ -1,0 +1,487 @@
+#!/usr/bin/env node
+// wp-static-mirror – Spiegelt eine WordPress-Website als statische HTML-Kopie.
+//
+// Phasen (einzeln oder "all"):
+//   node mirror.mjs crawl   --url https://www.example.com --out ./static [--max-pages 300]
+//   node mirror.mjs assets  --out ./static
+//   node mirror.mjs rewrite --out ./static [--strip "cookie-notice,borlabs,complianz"]
+//   node mirror.mjs check   --out ./static
+//   node mirror.mjs all     --url https://www.example.com --out ./static [--max-pages 300] [--strip ...]
+//
+// Zustand liegt in <out>/.mirror/ (pages.json, assets.json, config.json) –
+// jede Phase ist einzeln wiederholbar, Downloads werden übersprungen wenn vorhanden.
+import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+
+// ---------- CLI ----------
+const args = process.argv.slice(2);
+const PHASE = args[0] && !args[0].startsWith('--') ? args[0] : 'all';
+function arg(name, dflt) {
+  const i = args.indexOf('--' + name);
+  return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
+}
+const OUT = resolve(arg('out', './static-mirror'));
+const MAX_PAGES = parseInt(arg('max-pages', '300'), 10);
+const STRIP = (arg('strip', '') || '').split(',').map(s => s.trim()).filter(Boolean);
+const STATE = join(OUT, '.mirror');
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+
+// ---------- Zustand ----------
+function loadJson(f, dflt) { try { return JSON.parse(readFileSync(join(STATE, f), 'utf8')); } catch { return dflt; } }
+function saveJson(f, data) { mkdirSync(STATE, { recursive: true }); writeFileSync(join(STATE, f), JSON.stringify(data, null, 1)); }
+
+let config = loadJson('config.json', null);
+if (arg('url', null)) {
+  const u = new URL(arg('url'));
+  config = { startUrl: u.href, host: u.host };
+  saveJson('config.json', config);
+}
+if (!config) { console.error('Fehler: --url fehlt (beim ersten Aufruf nötig).'); process.exit(1); }
+const HOST = config.host;
+const HOST_RE = HOST.replace(/^www\./, '').replace(/\./g, '\\.');
+// eigene Domain mit und ohne www akzeptieren
+const OWN_HOST = new RegExp(`^(www\\.)?${HOST_RE}$`);
+
+// pages: { "/pfad/": "pfad/index.html" }   assets: { "<normUrl>": {local, fetchUrl} }
+const pages = new Map(Object.entries(loadJson('pages.json', {})));
+const assets = new Map(Object.entries(loadJson('assets.json', {})));
+
+// ---------- URL-Helfer ----------
+const ASSET_EXT = /\.(css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|cur|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg|pdf)$/i;
+const FONT_HOSTS = /^(fonts\.googleapis\.com|fonts\.gstatic\.com|use\.fontawesome\.com|secure\.gravatar\.com|ajax\.googleapis\.com|cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|s[0-9]\.wp\.com)$/;
+// Bewusst NICHT lokalisieren: Adobe Fonts (Lizenz verbietet Self-Hosting, Kit ist
+// domaingebunden) sowie Tracking-/Analytics-Endpunkte (Umgang klärt der Nutzer-Checkpoint).
+const KEEP_EXTERNAL = /(^|\.)?(use\.typekit\.net|p\.typekit\.net|typekit\.com|stats\.wp\.com|pixel\.wp\.com|google-analytics\.com|googletagmanager\.com|matomo|analytics)/i;
+
+function normalize(u) {
+  let s = u.replace(/&#0?38;/g, '&').replace(/&amp;/g, '&').replace(/[.,;]+$/, '');
+  if (s.startsWith('//')) s = 'https:' + s;
+  s = s.replace(/^http:\/\//, 'https://');
+  return s;
+}
+
+// Query-Parameter -> eindeutiger Dateinamens-Suffix (Cache-Buster ver/ssl/minify zählen nicht)
+function querySuffix(qs) {
+  const p = new URLSearchParams(qs || '');
+  for (const drop of ['ver', 'ssl', 'minify', 'cache', 'time', 'nocache']) p.delete(drop);
+  const parts = [];
+  for (const [k, v] of [...p.entries()].sort()) parts.push(`${k}-${v.replace(/[^0-9a-zA-Z]+/g, 'x').substring(0, 40)}`);
+  return parts.length ? '.' + parts.join('.') : '';
+}
+
+function withSuffix(path, suffix) {
+  if (!suffix) return path;
+  return ASSET_EXT.test(path) ? path.replace(/(\.[a-zA-Z0-9]+)$/, `${suffix}$1`) : path + suffix;
+}
+
+function sanitize(p) {
+  // Windows-inkompatible Zeichen in Dateipfaden ersetzen
+  return decodeURIComponent(p).replace(/[:*?"<>|]/g, '_');
+}
+
+// normalisierte URL -> { local, fetchUrl } oder null wenn kein spiegelbares Asset
+function classifyAsset(nu) {
+  let url;
+  try { url = new URL(nu); } catch { return null; }
+  if (KEEP_EXTERNAL.test(url.host)) return null;
+  const path = url.pathname, qs = url.search.replace(/^\?/, '');
+  let local = null;
+  let m;
+  if ((m = url.host.match(/^i[0-9]\.wp\.com$/))) {
+    // Jetpack-Photon-CDN: i0.wp.com/<echter-host>/<pfad>?fit=...
+    const inner = path.replace(/^\//, '');
+    const slash = inner.indexOf('/');
+    if (slash < 0) return null;
+    const innerHost = inner.substring(0, slash), innerPath = inner.substring(slash);
+    local = OWN_HOST.test(innerHost)
+      ? withSuffix(innerPath, querySuffix(qs))
+      : `ext/${innerHost}${withSuffix(innerPath, querySuffix(qs))}`;
+  } else if (url.host === 'c0.wp.com') {
+    // Jetpack-Asset-CDN: /c/<wp-ver>/<pfad> oder /p/<plugin>/<ver>/<pfad>
+    if ((m = path.match(/^\/c\/[0-9.]+(\/.+)$/))) local = m[1];
+    else if ((m = path.match(/^\/p\/([a-z0-9-]+)\/[0-9.]+(\/.+)$/))) local = `/wp-content/plugins/${m[1]}${m[2]}`;
+    else return null;
+  } else if (OWN_HOST.test(url.host)) {
+    if (/^\/(wp-content|wp-includes)\//.test(path) || ASSET_EXT.test(path)) local = withSuffix(path, querySuffix(qs));
+    else return null;
+  } else if (FONT_HOSTS.test(url.host) || ASSET_EXT.test(path)) {
+    local = `ext/${url.host}${withSuffix(path, querySuffix(qs))}`;
+  } else return null;
+  local = sanitize(local.replace(/^\//, ''));
+  if (!local || local.endsWith('/')) return null;
+  // Verzeichnis-URLs ohne Dateiendung sind keine Dateien (Ausnahme: ext/-Bucket, Endung wird nachgereicht)
+  if (!ASSET_EXT.test(local) && !local.startsWith('ext/')) return null;
+  return { local, fetchUrl: nu };
+}
+
+// Seiten-URL -> kanonischer Pfad ("/about/") oder null wenn keine spiegelbare Seite
+function classifyPage(nu) {
+  let url;
+  try { url = new URL(nu); } catch { return null; }
+  if (!OWN_HOST.test(url.host)) return null;
+  let p = url.pathname;
+  if (url.search) return null;                       // ?s=, ?p=, ?replytocom= usw. nicht spiegeln
+  if (ASSET_EXT.test(p)) return null;
+  if (/wp-admin|wp-login|wp-json|xmlrpc|\/feed\/?$|trackback|\.(php|xml|txt)$/.test(p)) return null;
+  if (!p.endsWith('/')) p += '/';
+  return p;
+}
+
+function pageOut(pagePath) { return pagePath === '/' ? 'index.html' : sanitize(pagePath.replace(/^\/|\/$/g, '')) + '/index.html'; }
+
+// ---------- Download ----------
+async function fetchBin(url, tries = 3, ua = UA) {
+  for (let i = 1; i <= tries; i++) {
+    try {
+      const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': ua } });
+      if (r.ok) return { buf: Buffer.from(await r.arrayBuffer()), type: r.headers.get('content-type') || '', finalUrl: r.url };
+      if (r.status === 404 || r.status === 410) return null;
+      if (r.status === 400 && /i[0-9]\.wp\.com/.test(url)) {
+        // Photon liefert für manche Bilder 400 -> Original direkt vom Ursprungs-Host laden
+        const m = url.match(/^https:\/\/i[0-9]\.wp\.com\/([^?]+)/);
+        if (m) return fetchBin('https://' + m[1], 1);
+      }
+      throw new Error('HTTP ' + r.status);
+    } catch (e) {
+      if (i === tries) { console.error(`  FEHLER ${url}: ${e.message}`); return null; }
+      await new Promise(r => setTimeout(r, 700 * i));
+    }
+  }
+}
+
+const EXT_BY_TYPE = { 'text/css': '.css', 'text/javascript': '.js', 'application/javascript': '.js', 'font/woff2': '.woff2', 'font/woff': '.woff', 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/svg+xml': '.svg', 'image/webp': '.webp' };
+
+async function downloadAssets(entries) {
+  const queue = entries.filter(e => !existsSync(join(OUT, e.local)));
+  console.log(`Assets zu laden: ${queue.length} (bereits vorhanden: ${entries.length - queue.length})`);
+  let done = 0, failed = 0;
+  async function worker() {
+    while (queue.length) {
+      const item = queue.shift();
+      let r = await fetchBin(item.fetchUrl);
+      // WebP-Content-Negotiation: mancher Server liefert an Browser-UAs WebP-Bytes
+      // unter .png/.jpg-URLs aus -> mit neutralem UA erneut laden, um das Original zu bekommen
+      if (r && /\.(png|jpe?g|gif)$/i.test(item.local) && r.buf.length > 12 &&
+          r.buf.toString('ascii', 0, 4) === 'RIFF' && r.buf.toString('ascii', 8, 12) === 'WEBP') {
+        const orig = await fetchBin(item.fetchUrl, 2, 'curl/8');
+        if (orig && !(orig.buf.toString('ascii', 0, 4) === 'RIFF')) r = orig;
+        else console.error(`  HINWEIS: ${item.local} bleibt WebP (Server liefert kein Original)`);
+      }
+      if (r) {
+        // fehlende Dateiendung anhand Content-Type ergänzen (z. B. fonts.googleapis.com/css)
+        if (!ASSET_EXT.test(item.local)) {
+          const ext = EXT_BY_TYPE[r.type.split(';')[0].trim()];
+          if (ext) { item.local += ext; assets.set(item.fetchUrl, { local: item.local, fetchUrl: item.fetchUrl }); }
+        }
+        const f = join(OUT, item.local);
+        mkdirSync(dirname(f), { recursive: true });
+        writeFileSync(f, r.buf);
+      } else failed++;
+      if (++done % 100 === 0) console.log(`  ${done}/${queue.length + done} ...`);
+    }
+  }
+  await Promise.all(Array.from({ length: 12 }, worker));
+  console.log(`  fertig: ${done - failed} ok, ${failed} fehlgeschlagen`);
+}
+
+// ---------- Phase: crawl ----------
+// ";" ausgeschlossen: WooCommerce-Galerien verketten mehrere Bild-URLs per Semikolon in data-Attributen
+const URL_IN_HTML = /(?:https?:)?\/\/[a-z0-9.-]+\/[^"'\s<>)\\,;]*/gi;
+
+function collectAssetUrls(html, pageUrl) {
+  // absolute + protokoll-relative URLs
+  for (const raw of html.match(URL_IN_HTML) || []) {
+    const nu = normalize(raw);
+    if (!assets.has(nu)) {
+      const c = classifyAsset(nu);
+      if (c) assets.set(nu, c);
+    }
+  }
+  // wurzel-relative Verweise (src="/wp-content/...")
+  for (const m of html.matchAll(/(?:src|href)="(\/[^"\/][^"]*)"/g)) {
+    const nu = normalize(new URL(m[1], pageUrl).href);
+    if (!assets.has(nu)) {
+      const c = classifyAsset(nu);
+      if (c) assets.set(nu, c);
+    }
+  }
+  // srcset-Kandidaten
+  for (const m of html.matchAll(/srcset="([^"]+)"/g)) {
+    for (const part of m[1].split(',')) {
+      const cand = part.trim().split(/\s+/)[0];
+      if (!cand) continue;
+      try {
+        const nu = normalize(new URL(cand.replace(/&#0?38;/g, '&'), pageUrl).href);
+        if (!assets.has(nu)) { const c = classifyAsset(nu); if (c) assets.set(nu, c); }
+      } catch { /* ignorieren */ }
+    }
+  }
+}
+
+async function crawl() {
+  const queue = ['/'];
+  const seen = new Set(queue);
+  mkdirSync(join(STATE, 'html'), { recursive: true });
+  while (queue.length && pages.size < MAX_PAGES) {
+    const pagePath = queue.shift();
+    const url = `https://${HOST}${pagePath}`;
+    const r = await fetchBin(url);
+    if (!r) { console.error(`  Seite nicht ladbar: ${pagePath}`); continue; }
+    // Redirect-Ziel als kanonischen Pfad verwenden
+    const finalPath = classifyPage(normalize(r.finalUrl)) || pagePath;
+    if (pages.has(finalPath)) continue;
+    const html = r.buf.toString('utf8');
+    if (!/<html/i.test(html.substring(0, 2000))) continue;
+    pages.set(finalPath, pageOut(finalPath));
+    writeFileSync(join(STATE, 'html', pageOut(finalPath).replace(/\//g, '__')), html);
+    console.log(`  [${pages.size}] ${finalPath}`);
+    collectAssetUrls(html, url);
+    // interne Links einsammeln
+    for (const m of html.matchAll(/<a\s[^>]*href="([^"#]+)[^"]*"/gi)) {
+      let target;
+      try { target = normalize(new URL(m[1].replace(/&#0?38;/g, '&'), url).href); } catch { continue; }
+      const pp = classifyPage(target);
+      if (pp && !seen.has(pp) && !pages.has(pp)) { seen.add(pp); queue.push(pp); }
+    }
+  }
+  if (queue.length) console.log(`Hinweis: --max-pages ${MAX_PAGES} erreicht, ${queue.length} Seiten nicht gecrawlt.`);
+  saveJson('pages.json', Object.fromEntries(pages));
+  saveJson('assets.json', Object.fromEntries(assets));
+  console.log(`Crawl fertig: ${pages.size} Seiten, ${assets.size} Asset-URLs erkannt.`);
+}
+
+// ---------- Phase: assets (inkl. CSS-Referenzen) ----------
+function* walkFiles(dir, ext) {
+  if (!existsSync(dir)) return;
+  for (const e of readdirSync(dir)) {
+    if (e === '.mirror') continue;
+    const f = join(dir, e);
+    if (statSync(f).isDirectory()) yield* walkFiles(f, ext);
+    else if (f.endsWith(ext)) yield f;
+  }
+}
+
+function localToRemote(localRel) {
+  for (const [nu, a] of assets) if (a.local === localRel) return nu;
+  return `https://${HOST}/${localRel}`;
+}
+
+async function cssPass() {
+  for (let round = 1; round <= 3; round++) {
+    const extra = new Map();
+    for (const cssFile of walkFiles(OUT, '.css')) {
+      const css = readFileSync(cssFile, 'utf8');
+      const localRel = relative(OUT, cssFile).replace(/\\/g, '/');
+      const remoteBase = localToRemote(localRel);
+      for (const m of css.matchAll(/(?:url\(\s*['"]?|@import\s+['"])([^'")?#]+)(?:[?#][^'")]*)?['"]?\s*\)?/g)) {
+        const ref = m[1].trim();
+        if (!ref || ref.startsWith('data:')) continue;
+        let abs;
+        try { abs = normalize(/^(https?:)?\/\//.test(ref) ? ref : new URL(ref, remoteBase).href); } catch { continue; }
+        const c = classifyAsset(abs);
+        if (c && !existsSync(join(OUT, c.local)) && !assets.has(abs)) { assets.set(abs, c); extra.set(abs, c); }
+      }
+    }
+    if (!extra.size) break;
+    console.log(`CSS-Pass ${round}: ${extra.size} zusätzliche Dateien`);
+    await downloadAssets([...extra.values()]);
+  }
+  // absolute UND wurzel-relative URLs in CSS -> relative lokale Pfade
+  let changed = 0;
+  for (const cssFile of walkFiles(OUT, '.css')) {
+    const before = readFileSync(cssFile, 'utf8');
+    const after = before.replace(/url\(\s*(['"]?)((?:(?:https?:)?\/\/|\/)[^'")]+?)\1\s*\)/g, (whole, q, absRaw) => {
+      // url(/wp-content/...) ist wurzel-relativ zur Original-Domain (typisch bei W3TC-Minify)
+      const abs = absRaw.startsWith('//') || /^https?:/.test(absRaw) ? absRaw : `https://${HOST}${absRaw}`;
+      const c = classifyAsset(normalize(abs));
+      if (!c) return whole;
+      const target = join(OUT, c.local);
+      if (!existsSync(target)) return whole;
+      return `url(${q}${relative(dirname(cssFile), target).replace(/\\/g, '/')}${q})`;
+    });
+    if (after !== before) { writeFileSync(cssFile, after); changed++; }
+  }
+  console.log(`CSS umgeschrieben: ${changed} Dateien`);
+  saveJson('assets.json', Object.fromEntries(assets));
+}
+
+// ---------- Phase: rewrite ----------
+function stripBallast(html) {
+  html = html
+    .replace(/<script[^>]*>\s*window\._wpemojiSettings[\s\S]*?<\/script>/gi, '')
+    .replace(/<link[^>]*rel=["'](?:dns-prefetch|preconnect|pingback|EditURI|wlwmanifest|shortlink|profile)["'][^>]*\/?>\s*/gi, '')
+    .replace(/<link[^>]*rel=["']alternate["'][^>]*type=["']application\/(?:rss\+xml|atom\+xml|json(?:\+oembed)?)["'][^>]*\/?>\s*/gi, '')
+    .replace(/<link[^>]*type=["']text\/xml\+oembed["'][^>]*\/?>\s*/gi, '')
+    .replace(/<link[^>]*rel=["']https:\/\/api\.w\.org\/["'][^>]*\/?>\s*/gi, '')
+    .replace(/<script[^>]*src=["'][^"']*image-cdn(?:\.min)?\.js[^"']*["'][^>]*>\s*<\/script>\s*/gi, '');
+  // Consent-Content-Blocker rückgängig machen, wenn das Consent-Plugin entfernt wird:
+  // Real Cookie Banner & Co. benennen Attribute blockierter Elemente um
+  // (src -> consent-original-src-_, data-settings -> consent-original-data-settings-_)
+  // und setzen type="application/consent". Ohne Plugin-JS stellt nichts sie wieder her --
+  // Embeds/Widgets (YouTube, Elementor-Video-Playlist) blieben sonst dauerhaft tot.
+  if (STRIP.some(p => /cookie|consent|rcb|borlabs|cmplz|complianz|usercentrics|moove|cookiebot/i.test(p))) {
+    html = html
+      .replace(/\s*type="application\/consent"/g, '')
+      .replace(/consent-original-([a-z0-9_-]+?)-_=/g, '$1=');
+  }
+  // nutzerdefinierte Muster (z. B. Cookie-Plugins): passende script/link/style-Tags entfernen
+  for (const pat of STRIP) {
+    const p = pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    html = html
+      .replace(new RegExp(`<script[^>]*${p}[^>]*>[\\s\\S]*?<\\/script>\\s*`, 'gi'), '')
+      .replace(new RegExp(`<script[^>]*>(?:(?!<\\/script>)[\\s\\S])*${p}(?:(?!<\\/script>)[\\s\\S])*<\\/script>\\s*`, 'gi'), '')
+      .replace(new RegExp(`<link[^>]*${p}[^>]*\\/?>\\s*`, 'gi'), '')
+      .replace(new RegExp(`<div[^>]*(?:id|class)="[^"]*${p}[^"]*"[^>]*>[\\s\\S]*?<\\/div>\\s*`, 'gi'), '');
+  }
+  return html;
+}
+
+function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+function rewritePage(outPath, html) {
+  const depth = outPath.split('/').length - 1;
+  const prefix = depth ? '../'.repeat(depth) : '';
+  html = stripBallast(html);
+
+  // 1) Asset-URLs (längste zuerst; http/https/protokoll-relativ; &-Entities)
+  const repl = [];
+  for (const [nu, a] of assets) {
+    if (!existsSync(join(OUT, a.local))) continue;
+    const bare = nu.replace(/^https:/, '');
+    for (const proto of [nu, 'http:' + bare, bare]) {
+      repl.push([proto, prefix + a.local]);
+      if (proto.includes('&')) {
+        repl.push([proto.replace(/&/g, '&#038;'), prefix + a.local]);
+        repl.push([proto.replace(/&/g, '&amp;'), prefix + a.local]);
+      }
+    }
+  }
+  repl.sort((x, y) => y[0].length - x[0].length);
+  for (const [from, to] of repl) if (html.includes(from)) html = html.split(from).join(to);
+
+  // wurzel-relative Asset-Pfade (src="/wp-content/...")
+  html = html.replace(/(src|href)="(\/(?:wp-content|wp-includes)\/[^"]+)"/g, (whole, attr, p) => {
+    const c = classifyAsset(normalize(`https://${HOST}${p}`));
+    return c && existsSync(join(OUT, c.local)) ? `${attr}="${prefix}${c.local}"` : whole;
+  });
+
+  // 2) interne Seitenlinks -> lokale index.html (funktioniert per file:// und HTTP)
+  const sortedPages = [...pages.entries()].sort((a, b) => b[0].length - a[0].length);
+  for (const [pagePath, file] of sortedPages) {
+    const target = prefix + file;
+    for (const proto of ['https://', 'http://', '//']) {
+      for (const host of [HOST, HOST.replace(/^www\./, '')]) {
+        const base = `${proto}${host}${pagePath}`;
+        html = html.split(`href="${base}"`).join(`href="${target}"`);
+        html = html.split(`href="${base}#`).join(`href="${target}#`);
+        html = html.split(`data-link="${base}"`).join(`data-link="${target}"`);
+        // Variante ohne Slash am Ende
+        const noSlash = base.replace(/\/$/, '');
+        if (noSlash !== base) html = html.split(`href="${noSlash}"`).join(`href="${target}"`);
+      }
+    }
+    // wurzel-relativ: href="/pfad/"
+    if (pagePath !== '/') {
+      html = html.replace(new RegExp(`href="${escapeRe(pagePath)}(#[^"]*)?"`, 'g'), (w, anchor) => `href="${target}${anchor || ''}"`);
+    }
+  }
+  // nackte Domain (Logo-Link)
+  for (const proto of ['https://', 'http://']) {
+    for (const host of [HOST, HOST.replace(/^www\./, '')]) {
+      html = html.split(`href="${proto}${host}"`).join(`href="${prefix}index.html"`);
+      html = html.split(`href="${proto}${host}/"`).join(`href="${prefix}index.html"`);
+    }
+  }
+  html = html.split(`href="/"`).join(`href="${prefix}index.html"`);
+
+  // JSON-escaped Asset-Basis-URLs in Inline-Konfigs (z. B. elementorFrontendConfig.urls.assets:
+  // "https:\/\/domain\/wp-content\/...") -> relativ, damit Webpack-Lazy-Loading lokal lädt.
+  // Nur wp-content/wp-includes, damit Seiten-URLs in JSON-LD unangetastet bleiben.
+  for (const proto of ['https:\\/\\/', 'http:\\/\\/', '\\/\\/']) {
+    for (const host of [HOST, HOST.replace(/^www\./, '')]) {
+      for (const dir of ['wp-content', 'wp-includes']) {
+        html = html.split(`${proto}${host}\\/${dir}\\/`).join(`${prefix}${dir}\\/`);
+      }
+    }
+  }
+  return html;
+}
+
+function rewriteAll() {
+  let n = 0;
+  for (const [pagePath, outPath] of pages) {
+    const src = join(STATE, 'html', outPath.replace(/\//g, '__'));
+    if (!existsSync(src)) { console.error(`  Quelle fehlt: ${pagePath}`); continue; }
+    const html = rewritePage(outPath, readFileSync(src, 'utf8'));
+    const f = join(OUT, outPath);
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, html);
+    n++;
+  }
+  console.log(`Rewrite fertig: ${n} Seiten geschrieben.`);
+}
+
+// ---------- Phase: check ----------
+function check() {
+  let refs = 0; const missing = [];
+  for (const htmlFile of walkFiles(OUT, '.html')) {
+    const html = readFileSync(htmlFile, 'utf8');
+    const dir = dirname(htmlFile);
+    const targets = new Set();
+    for (const m of html.matchAll(/(?:src|href)="([^"]+)"/g)) targets.add(m[1]);
+    for (const m of html.matchAll(/srcset="([^"]+)"/g))
+      for (const part of m[1].split(',')) targets.add(part.trim().split(/\s+/)[0]);
+    for (let t of targets) {
+      if (!t || /^(https?:|\/\/|mailto:|tel:|#|data:|javascript:)/.test(t)) continue;
+      t = t.split('#')[0].split('?')[0];
+      if (!t) continue;
+      refs++;
+      // wurzel-relative Pfade beziehen sich auf die Mirror-Wurzel, nicht auf die Datei
+      const base = t.startsWith('/') ? resolve(OUT, '.' + t) : resolve(dir, t);
+      if (!existsSync(decodeURIComponent(base))) missing.push(`${relative(OUT, htmlFile)} -> ${t}`);
+    }
+  }
+  for (const cssFile of walkFiles(OUT, '.css')) {
+    const css = readFileSync(cssFile, 'utf8');
+    for (const m of css.matchAll(/url\(\s*['"]?([^'")?#]+)(?:[?#][^'")]*)?['"]?\s*\)/g)) {
+      const ref = m[1].trim();
+      if (!ref || /^(data:|https?:|\/\/)/.test(ref)) continue;
+      refs++;
+      const base = ref.startsWith('/') ? resolve(OUT, '.' + ref) : resolve(dirname(cssFile), ref);
+      if (!existsSync(decodeURIComponent(base))) missing.push(`${relative(OUT, cssFile)} -> ${ref}`);
+    }
+  }
+  console.log(`CHECK: ${refs} lokale Verweise geprüft, ${missing.length} fehlen.`);
+  missing.slice(0, 50).forEach(x => console.log('  FEHLT: ' + x));
+  if (missing.length) process.exitCode = 1;
+}
+
+// ---------- Phase: add (zur Laufzeit nachgeladene Dateien manuell ergänzen) ----------
+// Aufruf: node mirror.mjs add --out <ziel> <url1> <url2> ...
+// Für Dateien, die erst per JS geladen werden (z. B. Elementor-Webpack-Bundles) und deshalb
+// beim Crawl unsichtbar sind. URLs aus dem Netzwerk-Log der Browser-Verifikation übernehmen.
+async function addUrls() {
+  const urls = args.filter(a => /^https?:\/\//.test(a));
+  const items = [];
+  for (const u of urls) {
+    const nu = normalize(u);
+    const c = classifyAsset(nu);
+    if (!c) { console.error(`  übersprungen (kein spiegelbares Asset): ${u}`); continue; }
+    assets.set(nu, c);
+    items.push(c);
+  }
+  await downloadAssets(items);
+  saveJson('assets.json', Object.fromEntries(assets));
+  console.log(`${items.length} URLs ergänzt – danach "rewrite" erneut ausführen.`);
+}
+
+// ---------- Ausführung ----------
+const run = async () => {
+  if (PHASE === 'add') await addUrls();
+  if (PHASE === 'crawl' || PHASE === 'all') await crawl();
+  if (PHASE === 'assets' || PHASE === 'all') { await downloadAssets([...assets.values()]); await cssPass(); }
+  if (PHASE === 'rewrite' || PHASE === 'all') rewriteAll();
+  if (PHASE === 'check' || PHASE === 'all') check();
+  console.log('OK – Phase(n) abgeschlossen.');
+};
+run();

@@ -1,0 +1,9 @@
+{
+  "name": "wp-static-mirror",
+  "version": "1.0.0",
+  "description": "Erstellt eine 100% visuell akkurate, responsive, statische HTML-Kopie einer Live-WordPress-Website — inkl. aller Bilder (auch CDN-Größenvarianten), CSS, JS und Fonts, komplett offline-fähig und mit erhaltener URL-Struktur. Fragt vor dem Spiegeln, wie mit dynamischen Elementen (Formulare, Suche, Shop, Cookie-Banner, Tracking) umgegangen werden soll.",
+  "author": {
+    "name": "Michael Weber",
+    "email": "hello@michaelweber.co"
+  }
+}

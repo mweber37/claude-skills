@@ -1,6 +1,6 @@
 {
   "name": "mweber37-skills",
-  "description": "Persönliche Claude-Code-Skills von Michael Weber — u. a. Design-Extraktion aus WordPress-/Page-Builder-Seiten.",
+  "description": "Persönliche Claude-Code-Skills von Michael Weber — u. a. Design-Extraktion aus WordPress-/Page-Builder-Seiten und statische HTML-Mirrors von WordPress-Websites.",
   "owner": {
     "name": "Michael Weber",
     "email": "hello@michaelweber.co"
@@ -10,6 +10,11 @@
       "name": "design-extraction",
       "source": "./plugins/design-extraction",
       "description": "Extrahiert Design-Tokens (Farben, Fonts, Hintergrundgrafiken, Assets) aus WordPress-/Page-Builder-Seiten (Elementor, Divi, theme.json) via curl + grep auf die generierten CSS-Dateien."
+    },
+    {
+      "name": "wp-static-mirror",
+      "source": "./plugins/wp-static-mirror",
+      "description": "Erstellt eine 100% visuell akkurate, responsive, statische HTML-Kopie einer Live-WordPress-Website — inkl. aller Bilder (auch CDN-Größenvarianten), CSS, JS und Fonts, komplett offline-fähig und mit erhaltener URL-Struktur. Fragt vor dem Spiegeln, wie mit dynamischen Elementen (Formulare, Suche, Shop, Cookie-Banner, Tracking) umgegangen werden soll."
     }
   ]
 }
