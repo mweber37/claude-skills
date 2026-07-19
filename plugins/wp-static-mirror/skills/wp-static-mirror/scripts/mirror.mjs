@@ -266,6 +266,35 @@ function localToRemote(localRel) {
   return `https://${HOST}/${localRel}`;
 }
 
+// Bekannte Laufzeit-Begleitdateien: werden von Skripten dynamisch nachgeladen und sind
+// im HTML unsichtbar. Von derselben Quell-Basis holen wie die Hauptdatei — wichtig, weil
+// z. B. Jetpack-Carousel den Swiper über jetpackSwiperLibraryPath von der eigenen Domain
+// lädt, wo die Datei oft 404 liefert, während die CDN-Basis (c0.wp.com) sie hat.
+const COMPANIONS = [
+  { wenn: /\/carousel\/jetpack-carousel(\.min)?\.js$/, dateien: ['swiper-bundle.min.js'] },
+];
+
+async function companionPass() {
+  const extra = [];
+  for (const [nu, a] of [...assets]) {
+    for (const c of COMPANIONS) {
+      if (!c.wenn.test(a.local)) continue;
+      for (const name of c.dateien) {
+        const local = a.local.replace(/[^/]+$/, name);
+        if ([...assets.values()].some(x => x.local === local)) continue;
+        const fetchUrl = nu.split('?')[0].replace(/[^/]+$/, name);
+        assets.set(fetchUrl, { local, fetchUrl });
+        extra.push({ local, fetchUrl });
+      }
+    }
+  }
+  if (extra.length) {
+    console.log(`Companion-Dateien (Laufzeit-Nachladungen): ${extra.length}`);
+    await downloadAssets(extra);
+    saveJson('assets.json', Object.fromEntries(assets));
+  }
+}
+
 async function cssPass() {
   for (let round = 1; round <= 3; round++) {
     const extra = new Map();
@@ -479,7 +508,7 @@ async function addUrls() {
 const run = async () => {
   if (PHASE === 'add') await addUrls();
   if (PHASE === 'crawl' || PHASE === 'all') await crawl();
-  if (PHASE === 'assets' || PHASE === 'all') { await downloadAssets([...assets.values()]); await cssPass(); }
+  if (PHASE === 'assets' || PHASE === 'all') { await downloadAssets([...assets.values()]); await companionPass(); await cssPass(); }
   if (PHASE === 'rewrite' || PHASE === 'all') rewriteAll();
   if (PHASE === 'check' || PHASE === 'all') check();
   console.log('OK – Phase(n) abgeschlossen.');

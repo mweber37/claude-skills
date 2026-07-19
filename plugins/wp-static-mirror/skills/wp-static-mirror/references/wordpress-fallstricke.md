@@ -258,7 +258,17 @@ Elementor lädt Widget-Handler **zur Laufzeit** nach (Dateien wie
    dadurch lädt Webpack anschließend relativ und damit lokal.
 
 Gleiches Muster gilt für andere Lazy-Loader (WooCommerce-Blocks, manche Theme-JS).
-Der verlässliche Detektor ist immer das Netzwerk-Log nach vollständigem Seitenaufbau.
+Der verlässliche Detektor ist immer das Netzwerk-Log nach vollständigem Seitenaufbau —
+und zwar **nach Interaktion**: Manche Nachladungen passieren erst beim Klick.
+
+Prominenter Fall: **Jetpack-Carousel** (Lightbox für WordPress-Galerien) lädt beim
+ersten Bild-Klick `swiper-bundle.min.js` über die Inline-Konfiguration
+`jetpackSwiperLibraryPath` (JSON-escaped URL). Doppelte Falle: Die dort eingetragene
+Eigen-Domain-URL liefert teils sogar auf der Live-Site 404 — funktionierend ist die
+CDN-Basis (`c0.wp.com/p/jetpack/<version>/...`). `mirror.mjs` lädt den Swiper deshalb
+automatisch als Companion-Datei von derselben Basis wie `jetpack-carousel.min.js`
+(COMPANIONS-Liste in der assets-Phase); die escaped Konfigurations-URL wird von der
+rewrite-Phase relativiert. Beim Verifizieren Galerie-Lightboxen immer per Klick testen.
 
 <a id="woocommerce"></a>
 ## 18. WooCommerce-Shops
