@@ -24,6 +24,7 @@ gezielt den passenden Abschnitt lesen.
 17. [Elementor: Webpack-Lazy-Loading und escaped URLs](#elementor)
 18. [WooCommerce-Shops](#woocommerce)
 19. [Consent-Content-Blocker (blockierte Embeds/Widgets)](#consent-blocker)
+20. [WPML: Browser-Language-Redirect auf die Live-Site](#wpml-redirect)
 
 <a id="photon"></a>
 ## 1. Jetpack Photon-CDN (i0.wp.com)
@@ -117,6 +118,20 @@ Pagination-Links hat (`/blog/page/2/`) – die funktionieren statisch. Ein
 verstecktes "Load More" neben funktionierender Pagination (`bk-hidden` o. ä.) kann
 bleiben. Gibt es **nur** Infinite Scroll, den Nutzer fragen: Pagination-URLs
 existieren in WordPress fast immer trotzdem und können mitgecrawlt werden.
+
+Praktischer Weg bei "Load More"-Portfolios (AJAX-Button, statisch bleibt die
+Übersicht bei der Erstanzeige stehen): Statt den Mechanismus nachzubauen, den
+Betreiber bitten, im WordPress die **Anzahl initial angezeigter Elemente
+hochzusetzen** (Einstellungen → Lesen bzw. Theme-Option) und **erst danach**
+spiegeln – dann ist alles im ersten Seitenabruf enthalten. Danach die
+Paginierungsseiten (`/page/2/` …) kontrollieren: Sie können leer oder verwaist
+zurückbleiben und gehören dann entfernt bzw. nicht mitgecrawlt.
+
+Achtung, verwandte Crawl-Falle: Manche Sites liefern für **jede** Seitenzahl
+HTTP 200 mit identischem Inhalt (`/page/247/` == `/page/2/`) statt 404. Der
+Crawler würde bis ans Limit Geisterseiten ziehen und echte Seiten verdrängen –
+`mirror.mjs` erkennt identischen Seiteninhalt inzwischen per Hash und
+überspringt ihn mit Warnung.
 
 <a id="formulare"></a>
 ## 8. Formulare, Suche, Kommentare
@@ -307,3 +322,24 @@ entfernen und `consent-original-<name>-_=` → `<name>=` umbenennen. Macht
 Consent-Plugin aussieht (cookie/consent/rcb/borlabs/cmplz/usercentrics/…).
 Bleibt der Banner dagegen drin, nichts anfassen — dann übernimmt das Plugin-JS
 die Wiederherstellung wie auf der Live-Site.
+
+<a id="wpml-redirect"></a>
+## 20. WPML: Browser-Language-Redirect auf die Live-Site
+
+Mehrsprachige WPML-Sites laden
+`sitepress-multilingual-cms/dist/js/browser-redirect/app.js`, das anhand der
+Browsersprache auf **absolute Live-URLs** weiterleitet. Im Mirror heißt das:
+Startseite öffnen → sofortige Weiterleitung auf die Live-Site. Das ist tückisch,
+weil der Mirror dadurch scheinbar funktioniert — man schaut in Wirklichkeit die
+Live-Site an. Deshalb in der Verifikation immer zuerst `location.href` prüfen.
+
+- **Erkennung**: `wpml_browser_redirect_params` im HTML (Inline-Konfiguration).
+- **Fix**: `mirror.mjs` entfernt Konfigurations-Skript und `browser-redirect`-
+  Skript-Tag automatisch in der rewrite-Phase. Aber: Der Redirect-Code steckt
+  häufig **zusätzlich in Minify-Bundles** (`wp-content/cache/minify/*.js`,
+  byte-identisch einkopiert) — diese Kopien findet man per Grep nach
+  `browser-redirect` oder `wpml_browser_redirect` über die heruntergeladenen
+  JS-Dateien und ersetzt die Datei bzw. den Code-Teil durch einen No-Op
+  (idempotent im postprocess-Skript, s. SKILL.md Phase 5).
+- Danach erneut testen: Startseite in **allen Sprachversionen** öffnen und
+  prüfen, dass `location.href` lokal bleibt.

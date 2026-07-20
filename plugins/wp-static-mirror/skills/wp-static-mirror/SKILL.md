@@ -56,7 +56,9 @@ Inventarisiere dann **dynamische Elemente** – diese Suchmuster auf der Startse
 |---|---|---|
 | Kontaktformular | `wpcf7`, `wpforms`, `gravity`, `ninja-forms`, `<form` | Nur Optik; Versand braucht Ersatzdienst |
 | Kommentare | `comment-form`, `wp-comments-post` | Anzeige ja, Schreiben nein |
-| Suche | `searchform`, `?s=` | Nein (oder clientseitig nachbauen) |
+| Suche | `searchform`, `search-form`, `?s=` | Nein (oder clientseitig nachbauen). Beim Entfernen das ganze `<aside>`-Widget löschen, nicht nur das Formular |
+| Meta-Widget | `widget_meta` (Log in, Feed-Links, WordPress.org) | Nach WP-Abschaltung komplett tot — ganzes `<aside>` entfernen, sonst bleibt eine leere „Meta"-Überschrift |
+| Video-Embeds | `youtube.com/embed`, `player.vimeo`, `<iframe` | Bleiben extern: online normal, **offline nie** — kein Mirror-Fehler. Optional Thumbnail-Fallback |
 | Shop | `woocommerce`, `add-to-cart` | Nein – Abbruchkriterium, Nutzer warnen |
 | Login/Mitglieder | `wp-login`, `logged-in` | Nein |
 | Cookie-Banner | `cookie-notice`, `cookie-law-info`, `complianz`, `cmplz`, `borlabs`, `cookieyes`, `moove_gdpr`, `usercentrics`, `real-cookie-banner`, `rcb-` | Optik ja, Consent-Logik meist sinnlos. Achtung: Consent-Plugins laden oft das Tracking — wer den Banner strippt, entfernt beides |
@@ -89,7 +91,12 @@ Biete pro Element diese Optionen an (Empfehlung zuerst, kurz begründet):
 4. **Auf Live-Site verlinken** – nur sinnvoll, wenn das WordPress parallel
    weiterläuft.
 
-Frage außerdem: Cookie-Banner behalten oder entfernen? Tracking behalten?
+Frage außerdem — **immer**: „Wird das WordPress danach abgeschaltet?" Die Antwort
+entscheidet gleich mehrere Punkte auf einmal: Meta-Widget und Such-Widget (tot nach
+Abschaltung → entfernen), Feed-Links, Archiv-Links und ob canonical/hreflang/og:url
+bleiben dürfen (ja bei gleicher Domain, nein bei Umzug auf eine andere).
+
+Weitere Fragen: Cookie-Banner behalten oder entfernen? Tracking behalten?
 Seitenumfang in Ordnung (Seitenzahl nennen)? Zielverzeichnis?
 
 Kläre auch die **Strategie**, wenn die Site einen schweren Page-Builder nutzt
@@ -118,15 +125,21 @@ node <skill-pfad>/scripts/mirror.mjs crawl  --url "https://www.example.com/" --o
 node <skill-pfad>/scripts/mirror.mjs assets --out <ziel>
 ```
 
-- `crawl` folgt allen internen Links (BFS), speichert Roh-HTML nach `<ziel>/.mirror/html/`
-  und erkennt Asset-URLs inkl. `srcset`, wurzel-relativer Pfade und der Jetpack-CDNs
-  (`i0.wp.com` Bildvarianten, `c0.wp.com` Core-Dateien). Läuft der Crawl ins
-  `--max-pages`-Limit, den Nutzer fragen statt still abzuschneiden.
-- `assets` lädt alles herunter (bereits vorhandene Dateien werden übersprungen –
-  gefahrlos wiederholbar) und macht danach automatisch den **CSS-Pass**: in CSS
-  referenzierte Dateien (Fonts, Sprites, Hintergrundbilder) nachladen und absolute
-  URLs in CSS relativieren. Photon-400-Fehler behandelt das Skript selbst
-  (Fallback auf den Ursprungs-Host).
+- `crawl` startet mit der `--url`-Seite **plus allen Sitemap-URLs als Seeds** (erreicht
+  so auch unverlinkte Seiten), folgt dann allen internen Links (BFS), speichert
+  Roh-HTML nach `<ziel>/.mirror/html/` und erkennt Asset-URLs inkl. `srcset`,
+  wurzel-relativer Pfade und der Jetpack-CDNs (`i0.wp.com` Bildvarianten,
+  `c0.wp.com` Core-Dateien). Identischer Seiteninhalt wird erkannt und mit Warnung
+  übersprungen (Endlos-Pagination). Läuft der Crawl ins `--max-pages`-Limit, den
+  Nutzer fragen statt still abzuschneiden.
+- `assets` lädt alles herunter (bereits vorhandene Dateien werden übersprungen)
+  und macht danach automatisch den **CSS-Pass**: in CSS referenzierte Dateien
+  (Fonts, Sprites, Hintergrundbilder) nachladen und absolute URLs in CSS
+  relativieren. Photon-400-Fehler behandelt das Skript selbst (Fallback auf den
+  Ursprungs-Host). **Bei fehlgeschlagenen Downloads die Phase wiederholen, bis die
+  Fehlerzahl stagniert** — Massendownloads lösen gern Rate-Limits aus, die beim
+  zweiten Anlauf verschwinden. Was danach noch fehlt, einzeln gegen die Live-Site
+  prüfen (`curl -sI`).
 - Einzelne dauerhaft fehlschlagende Downloads prüfen: Existiert die Datei auf der
   Live-Site überhaupt (`curl -sI <url>`)? Original-Themes enthalten gelegentlich
   tote Referenzen – die sind dann auch live kaputt und kein Mirror-Fehler
@@ -158,9 +171,15 @@ Edit auf die Blog-Übersicht umbiegen oder die Archive mitcrawlen.
 
 Jetzt die in Phase 2 getroffenen Entscheidungen einbauen, z. B. Formular-`action`
 auf Formspree umstellen, Such-Widget entfernen, Reste von Cookie-Plugin-Markup
-tilgen. Änderungen an den erzeugten HTML-Dateien mit Edit vornehmen; bei Mustern,
-die auf vielen Seiten vorkommen, ein kleines Node-Skript nach dem Vorbild von
-`mirror.mjs` schreiben statt 30 Dateien von Hand zu editieren.
+tilgen.
+
+**Wichtigste Regel: Niemals von Hand in den erzeugten HTML-Dateien editieren.**
+Jeder spätere `rewrite`-Lauf (etwa nach einem Nachcrawl) erzeugt alle Seiten aus
+dem Roh-HTML neu — Handänderungen sind dann kommentarlos weg. Stattdessen jede
+Nachbearbeitung als **idempotentes Node-Skript** schreiben (z. B.
+`postprocess.mjs` im Zielordner) und dieses nach **jedem** `rewrite` erneut
+ausführen. So bleibt die komplette Pipeline wiederholbar:
+`crawl → assets → rewrite → postprocess → check`.
 
 ## Phase 6: Verifikation
 
@@ -178,6 +197,34 @@ beobachten: Lazy-Loader (Elementor & Co.) fordern ihre Handler erst beim
 Seitenaufruf an — Seiten mit einzigartigen Widgets (Tabs, Karussells) brauchen
 eigene Bundles, die nur so auffallen. Interaktive Elemente auch **funktional**
 testen (Tab anklicken, Slider beobachten), nicht nur optisch.
+
+Drei Regeln aus der Praxis:
+
+- **Zuerst prüfen: Bleibt die Startseite auf sich selbst?** WPML-Sites leiten per
+  Browser-Sprache auf absolute Live-URLs um — der Mirror „funktioniert", zeigt
+  aber in Wahrheit die Live-Site an (Fallstricke §20). Nach dem Laden
+  `location.href` kontrollieren.
+- **Bei grep-Prüfungen `.mirror/` ausschließen** (`--exclude-dir=".mirror"`):
+  die Roh-HTML-Kopien dort enthalten absichtlich noch alle Live-URLs und
+  erzeugen sonst Fehlalarme.
+- **Messen statt anschauen**: Screenshots sind in Preview-Umgebungen notorisch
+  unzuverlässig (Timeouts) — eine JS-Abfrage liefert belastbare Zahlen. Fertiges
+  Snippet pro Seite:
+
+```js
+(() => {
+  const imgs = [...document.querySelectorAll('img')];
+  return {
+    url: location.href,                          // muss lokal bleiben (WPML!)
+    kaputteBilder: imgs.filter(i => i.complete && i.naturalWidth === 0).map(i => i.src).slice(0, 5),
+    querscrollen: document.body.scrollWidth > window.innerWidth,
+    liveLinks: [...document.querySelectorAll('a[href]')]
+      .filter(a => a.href.includes('ORIGINAL-DOMAIN')).length,
+    externeRequests: performance.getEntriesByType('resource')
+      .filter(r => r.name.includes('ORIGINAL-DOMAIN') || r.name.includes('wp.com')).length
+  };
+})()
+```
 
 - Bilder: alle `img` mit `naturalWidth > 0`? Achtung, zwei bekannte False-Positives:
   `complete === false` trotz geladenem Bild (Theme-JS tauscht `src`) und Bilder mit
