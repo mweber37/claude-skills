@@ -61,8 +61,9 @@ const assets = new Map(Object.entries(loadJson('assets.json', {})));
 const ASSET_EXT = /\.(css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|cur|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg|pdf)$/i;
 const FONT_HOSTS = /^(fonts\.googleapis\.com|fonts\.gstatic\.com|use\.fontawesome\.com|secure\.gravatar\.com|ajax\.googleapis\.com|cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|s[0-9]\.wp\.com)$/;
 // Bewusst NICHT lokalisieren: Adobe Fonts (Lizenz verbietet Self-Hosting, Kit ist
-// domaingebunden) sowie Tracking-/Analytics-Endpunkte (Umgang klärt der Nutzer-Checkpoint).
-const KEEP_EXTERNAL = /(^|\.)?(use\.typekit\.net|p\.typekit\.net|typekit\.com|stats\.wp\.com|pixel\.wp\.com|google-analytics\.com|googletagmanager\.com|matomo|analytics)/i;
+// domaingebunden), Tracking-/Analytics-Endpunkte (Umgang klärt der Nutzer-Checkpoint)
+// sowie Spamschutz-/Captcha-Dienste (Fingerprinting; lokalisiert ohnehin funktionslos).
+const KEEP_EXTERNAL = /(^|\.)?(use\.typekit\.net|p\.typekit\.net|typekit\.com|stats\.wp\.com|pixel\.wp\.com|google-analytics\.com|googletagmanager\.com|matomo|analytics|cleantalk\.org|recaptcha\.net|hcaptcha\.com|challenges\.cloudflare\.com)/i;
 
 function normalize(u) {
   let s = u.replace(/&#0?38;/g, '&').replace(/&amp;/g, '&').replace(/[.,;]+$/, '');

@@ -67,6 +67,7 @@ Inventarisiere dann **dynamische Elemente** – diese Suchmuster auf der Startse
 | Mehrsprachigkeit | `wpml`, `polylang`, `hreflang` | Ja, wenn alle Sprachversionen mitgecrawlt werden |
 | Newsletter | `mailchimp`, `mc4wp`, `feedburner` | Nur Optik; Versand braucht Ersatzdienst |
 | Tracking/Analytics | `google-analytics`, `gtag`, `googletagmanager`, `stats.wp.com`, `matomo` | Läuft statisch weiter – Nutzer fragen: behalten oder entfernen |
+| Spamschutz/Captcha | `cleantalk`, `apbct`, `ct_bot_detector`, `recaptcha`, `hcaptcha`, `turnstile` | Statisch nutzlos (Formulare senden ohnehin nicht) und macht **externe Fingerprint-Requests auf jeder Seite** — beim Tracking-Strip mitnehmen |
 | Adobe Fonts | `use.typekit.net` | Bleiben **extern** – Lizenz verbietet Self-Hosting; Kit ist domaingebunden (Nutzer warnen, falls Ziel-Domain wechselt) |
 
 Schätze außerdem den Umfang: Sitemap versuchen (`curl -sL .../sitemap.xml` oder
@@ -227,9 +228,10 @@ Drei weitere Regeln aus der Praxis:
   Browser-Sprache auf absolute Live-URLs um — der Mirror „funktioniert", zeigt
   aber in Wahrheit die Live-Site an (Fallstricke §20). Nach dem Laden
   `location.href` kontrollieren.
-- **Bei grep-Prüfungen `.mirror/` ausschließen** (`--exclude-dir=".mirror"`):
-  die Roh-HTML-Kopien dort enthalten absichtlich noch alle Live-URLs und
-  erzeugen sonst Fehlalarme.
+- **Bei grep-Prüfungen `.mirror/` ausschließen — und zwar mit
+  `--exclude-dir=.mirror` direkt am grep**, nicht per Pipe-Nachfilter:
+  `grep -o … | grep -v .mirror` funktioniert nicht, weil `-o` die Dateinamen
+  entfernt — man zählt dann Roh-HTML mit und diagnostiziert Phantom-Reste.
 - **Messen statt anschauen**: Screenshots sind in Preview-Umgebungen notorisch
   unzuverlässig (Timeouts) — eine JS-Abfrage liefert belastbare Zahlen. Fertiges
   Snippet pro Seite:
@@ -243,11 +245,19 @@ Drei weitere Regeln aus der Praxis:
     querscrollen: document.body.scrollWidth > window.innerWidth,
     liveLinks: [...document.querySelectorAll('a[href]')]
       .filter(a => a.href.includes('ORIGINAL-DOMAIN')).length,
+    // WICHTIG: auf "alles Nicht-Lokale" filtern, nicht nur auf die Original-Domain —
+    // sonst bleiben Dritt-Dienste (Spamschutz-Fingerprinting, CDNs) unsichtbar
     externeRequests: performance.getEntriesByType('resource')
-      .filter(r => r.name.includes('ORIGINAL-DOMAIN') || r.name.includes('wp.com')).length
+      .filter(r => !r.name.startsWith(location.origin) && !r.name.startsWith('data:'))
+      .map(r => new URL(r.name).host)
+      .reduce((acc, h) => (acc[h] = (acc[h] || 0) + 1, acc), {})
   };
 })()
 ```
+
+`externeRequests` listet die Fremd-Hosts mit Trefferzahl — jeden einzelnen bewusst
+einordnen: erwartet (bewusst externe Dienste wie Adobe Fonts) oder Leck
+(Spamschutz, Tracking, vergessene Assets)?
 
 - Bilder: alle `img` mit `naturalWidth > 0`? Achtung, zwei bekannte False-Positives:
   `complete === false` trotz geladenem Bild (Theme-JS tauscht `src`) und Bilder mit

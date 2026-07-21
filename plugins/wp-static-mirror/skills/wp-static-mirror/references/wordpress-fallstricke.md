@@ -332,7 +332,7 @@ Consent-Plugin aussieht (cookie/consent/rcb/borlabs/cmplz/usercentrics/…).
 Bleibt der Banner dagegen drin, nichts anfassen — dann übernimmt das Plugin-JS
 die Wiederherstellung wie auf der Live-Site.
 
-Zwei Fallen beim Wiederherstellen:
+Drei Fallen beim Wiederherstellen/Strippen:
 
 1. **Es macht auch blockiertes Tracking wieder scharf** (Praxisfall: Matomo lief
    danach ungefragt). Tracking deshalb immer **zusätzlich** strippen
@@ -342,6 +342,12 @@ Zwei Fallen beim Wiederherstellen:
    betroffene Elemente dauerhaft ausblenden, weil kein Plugin-JS sie mehr
    freigibt. `mirror.mjs` entfernt deshalb beim Wiederherstellen auch die
    `consent-*`-Attribute selbst — dann matcht der Selektor nichts mehr.
+3. **Der Hash-Plugin-Ordner gehört selbst ins `--strip`-Muster.** RCB liegt oft
+   unter `/wp-content/<32-hex>/dist/` und rendert `<link rel="preload">`-Hints
+   auf hash-benannte JS-Dateien, die kein „real-cookie-banner" im Namen tragen —
+   sie überleben einen Strip nach Plugin-Namen und laden das Banner-JS trotzdem.
+   Den konkreten Hex-Ordnernamen aus dem HTML ablesen und als eigenes Muster
+   mitgeben (z. B. `--strip "real-cookie-banner,rcb,consent,08bab052e7..."`).
 
 <a id="wpml-redirect"></a>
 ## 20. WPML: Browser-Language-Redirect auf die Live-Site
