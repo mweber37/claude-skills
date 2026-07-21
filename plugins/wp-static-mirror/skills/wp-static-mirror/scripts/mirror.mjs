@@ -332,22 +332,82 @@ const COMPANIONS = [
   { wenn: /\/carousel\/jetpack-carousel(\.min)?\.js$/, dateien: ['swiper-bundle.min.js'] },
 ];
 
+// Elementor bindet Conditional-CSS und die Swiper-Bibliothek nur auf manchen Seiten
+// ein, obwohl Popups/Karussells site-weit im Markup stecken. Ohne dialog.min.css
+// erscheinen Popups als normaler Inhalt am Seitenende statt als Overlay. Die Dateien
+// von derselben Basis wie die vorhandenen Elementor-Assets holen; 404 ist tolerierbar.
+const COMPANION_SETS = [
+  { erkennung: /plugins\/elementor\/assets\//, dateien: [
+      'css/conditionals/dialog.min.css', 'css/conditionals/e-swiper.min.css', 'css/conditionals/lightbox.min.css',
+      'lib/swiper/v8/swiper.min.js', 'lib/swiper/v8/css/swiper.min.css',
+      'lib/swiper/swiper.min.js', 'lib/swiper/css/swiper.min.css',
+      'lib/dialog/dialog.min.js' ] },
+  { erkennung: /plugins\/elementor-pro\/assets\//, dateien: ['css/conditionals/popup.min.css'] },
+];
+
 async function companionPass() {
   const extra = [];
+  const habenLocal = new Set([...assets.values()].map(x => x.local));
+  const merken = (local, fetchUrl) => {
+    if (habenLocal.has(local)) return;
+    habenLocal.add(local);
+    assets.set(fetchUrl, { local, fetchUrl });
+    extra.push({ local, fetchUrl });
+  };
   for (const [nu, a] of [...assets]) {
     for (const c of COMPANIONS) {
       if (!c.wenn.test(a.local)) continue;
-      for (const name of c.dateien) {
-        const local = a.local.replace(/[^/]+$/, name);
-        if ([...assets.values()].some(x => x.local === local)) continue;
-        const fetchUrl = nu.split('?')[0].replace(/[^/]+$/, name);
-        assets.set(fetchUrl, { local, fetchUrl });
-        extra.push({ local, fetchUrl });
-      }
+      for (const name of c.dateien) merken(a.local.replace(/[^/]+$/, name), nu.split('?')[0].replace(/[^/]+$/, name));
     }
+  }
+  for (const set of COMPANION_SETS) {
+    const vertreter = [...assets.entries()].find(([, a]) => set.erkennung.test(a.local));
+    if (!vertreter) continue;
+    const [nu, a] = vertreter;
+    const localBase = a.local.replace(/(assets\/).*$/, '$1');
+    const fetchBase = nu.split('?')[0].replace(/(assets\/).*$/, '$1');
+    for (const datei of set.dateien) merken(localBase + datei, fetchBase + datei);
   }
   if (extra.length) {
     console.log(`Companion-Dateien (Laufzeit-Nachladungen): ${extra.length}`);
+    await downloadAssets(extra);
+    saveJson('assets.json', Object.fromEntries(assets));
+  }
+}
+
+// Elementors Webpack-Runtimes enthalten die komplette Chunk-Karte im Klartext –
+// daraus lassen sich alle lazy geladenen Bundles (popup, loop, posts, ...) vorab
+// ableiten, statt sie erst per Netzwerk-Log auf jeder Seite einzusammeln.
+async function webpackChunkPass() {
+  const extra = [];
+  const habenLocal = new Set([...assets.values()].map(x => x.local));
+  for (const [nu, a] of [...assets]) {
+    if (!/webpack(-pro)?\.runtime(\.min)?\.js$/.test(a.local)) continue;
+    const f = join(OUT, a.local);
+    if (!existsSync(f)) continue;
+    const src = readFileSync(f, 'utf8');
+    const names = new Set();
+    // Variante 1: vollständige Dateinamen als String-Literale
+    for (const m of src.matchAll(/"([A-Za-z0-9_-]+\.[0-9a-f]{8,}\.bundle(?:\.min)?\.js)"/g)) names.add(m[1]);
+    // Variante 2: getrennte Namens- und Hash-Maps ({1:"popup",...} + {1:"7c44...",...})
+    const parse = s => Object.fromEntries([...s.matchAll(/(\d+):"([^"]+)"/g)].map(m => [m[1], m[2]]));
+    const objekte = [...src.matchAll(/\{(\d+:"[^{}]+")\}/g)].map(m => parse(m[1]));
+    const nameMap = objekte.find(o => Object.values(o).length > 2 && !Object.values(o).every(v => /^[0-9a-f]{8,}$/.test(v)) && Object.values(o).every(v => /^[A-Za-z0-9_-]+$/.test(v)));
+    const hashMap = objekte.find(o => Object.values(o).length > 2 && Object.values(o).every(v => /^[0-9a-f]{8,}$/.test(v)));
+    if (nameMap && hashMap) {
+      for (const [k, name] of Object.entries(nameMap)) if (hashMap[k]) names.add(`${name}.${hashMap[k]}.bundle.min.js`);
+    }
+    for (const name of names) {
+      const local = a.local.replace(/[^/]+$/, name);
+      if (habenLocal.has(local)) continue;
+      habenLocal.add(local);
+      const fetchUrl = nu.split('?')[0].replace(/[^/]+$/, name);
+      assets.set(fetchUrl, { local, fetchUrl });
+      extra.push({ local, fetchUrl });
+    }
+  }
+  if (extra.length) {
+    console.log(`Webpack-Chunks aus Runtime-Karten: ${extra.length}`);
     await downloadAssets(extra);
     saveJson('assets.json', Object.fromEntries(assets));
   }
@@ -386,7 +446,21 @@ async function cssPass() {
       if (!existsSync(target)) return whole;
       return `url(${q}${relative(dirname(cssFile), target).replace(/\\/g, '/')}${q})`;
     });
-    if (after !== before) { writeFileSync(cssFile, after); changed++; }
+    // file://-Härtung: SVG-Referenzen in mask/clip-path/filter als Daten-URI einbetten.
+    // Chrome behandelt bei file:// jede lokale Datei als fremde Herkunft — externe
+    // Maskendateien laden nicht, und eine leere Maske macht das Element komplett
+    // unsichtbar, ohne dass irgendeine DOM-Messung es bemerkt (Fallstricke §21).
+    const after2 = after.replace(
+      /((?:-webkit-)?(?:mask(?:-image|-box-image)?|clip-path|filter)\s*:[^;}]*?)url\(\s*(['"]?)([^'")]+?\.svg)(?:[?#][^'")]*)?\2\s*\)/gi,
+      (whole, decl, q, ref) => {
+        if (/^(https?:)?\/\//.test(ref) || ref.startsWith('data:')) return whole;
+        const target = ref.startsWith('/') ? join(OUT, '.' + ref) : resolve(dirname(cssFile), ref);
+        if (!existsSync(target)) return whole;
+        const buf = readFileSync(target);
+        if (buf.length > 10000) return whole;
+        return `${decl}url(${q}data:image/svg+xml;base64,${buf.toString('base64')}${q})`;
+      });
+    if (after2 !== before) { writeFileSync(cssFile, after2); changed++; }
   }
   console.log(`CSS umgeschrieben: ${changed} Dateien`);
   saveJson('assets.json', Object.fromEntries(assets));
@@ -414,7 +488,11 @@ function stripBallast(html) {
   if (STRIP.some(p => /cookie|consent|rcb|borlabs|cmplz|complianz|usercentrics|moove|cookiebot/i.test(p))) {
     html = html
       .replace(/\s*type="application\/consent"/g, '')
-      .replace(/consent-original-([a-z0-9_-]+?)-_=/g, '$1=');
+      .replace(/consent-original-([a-z0-9_-]+?)-_=/g, '$1=')
+      // Verbleibende consent-*-Attribute entfernen: das inline eingebettete
+      // Blocker-CSS ([consent-id]:not(...){opacity:0}) würde sonst Elemente
+      // dauerhaft ausblenden, weil kein Plugin-JS sie mehr freigibt
+      .replace(/\s+consent-(?:id|required|by|visual-use-parent|thumbnail)=(["'])[^"']*?\1/g, '');
   }
   // nutzerdefinierte Muster (z. B. Cookie-Plugins): passende script/link/style-Tags entfernen
   for (const pat of STRIP) {
@@ -430,10 +508,34 @@ function stripBallast(html) {
 
 function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
+// Tote WordPress-Endpunkte (wp-json, admin-ajax) per fetch-Wrapper mit leerer
+// gültiger Antwort bedienen: Elementor-Loop-Widgets u. a. rufen sie beim Laden auf;
+// ein Fehlschlag (statisch 404, bei file:// ist fetch ganz blockiert) kann die
+// gesamte Widget-Initialisierung abbrechen.
+const FETCH_STUB = '<script>/* wp-static-mirror: tote WP-Endpunkte abfangen */\n'
+  + '(function(){var f=window.fetch&&window.fetch.bind(window);window.fetch=function(u){'
+  + 'try{var s=String(u&&u.url||u);if(s.indexOf("wp-json")>-1||s.indexOf("admin-ajax.php")>-1){'
+  + 'return Promise.resolve(new Response("{}",{status:200,headers:{"Content-Type":"application/json"}}))}}catch(e){}'
+  + 'return f?f.apply(null,arguments):Promise.reject(new TypeError("fetch nicht verf\\u00fcgbar"))};})();</script>';
+
 function rewritePage(outPath, html) {
   const depth = outPath.split('/').length - 1;
   const prefix = depth ? '../'.repeat(depth) : '';
   html = stripBallast(html);
+
+  // file://-Härtung (Fallstricke §21):
+  // 1) loading="lazy" entfernen – löst bei file:// unzuverlässig aus; Bilder blieben
+  //    leer, behielten aber ihre Layoutgröße. Offline bringt Lazy-Loading nichts.
+  html = html.replace(/\s+loading=(["'])lazy\1/gi, '');
+  // 2) elementor-invisible: versteckt Bereiche bis zur JS-Einblende-Animation –
+  //    bleibt die aus, fehlen ganze Abschnitte. Nur echte class-Attribute anfassen,
+  //    damit Elementors data-settings-JSON unberührt bleibt.
+  html = html.replace(/class=(["'])([^"']*\belementor-invisible\b[^"']*)\1/g,
+    (w, q, v) => `class=${q}${v.replace(/\s*\belementor-invisible\b/g, '').trim()}${q}`);
+  // 3) fetch-Stub in den <head> injizieren (idempotent)
+  if (!html.includes('wp-static-mirror: tote WP-Endpunkte')) {
+    html = html.replace(/(<head[^>]*>)/i, (m) => m + '\n' + FETCH_STUB);
+  }
 
   // 1) Asset-URLs (längste zuerst; http/https/protokoll-relativ; &-Entities)
   const repl = [];
@@ -581,7 +683,7 @@ async function addUrls() {
 const run = async () => {
   if (PHASE === 'add') await addUrls();
   if (PHASE === 'crawl' || PHASE === 'all') await crawl();
-  if (PHASE === 'assets' || PHASE === 'all') { await downloadAssets([...assets.values()]); await companionPass(); await cssPass(); }
+  if (PHASE === 'assets' || PHASE === 'all') { await downloadAssets([...assets.values()]); await companionPass(); await webpackChunkPass(); await cssPass(); }
   if (PHASE === 'rewrite' || PHASE === 'all') rewriteAll();
   if (PHASE === 'check' || PHASE === 'all') check();
   console.log('OK – Phase(n) abgeschlossen.');

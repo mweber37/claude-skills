@@ -61,7 +61,7 @@ Inventarisiere dann **dynamische Elemente** – diese Suchmuster auf der Startse
 | Video-Embeds | `youtube.com/embed`, `player.vimeo`, `<iframe` | Bleiben extern: online normal, **offline nie** — kein Mirror-Fehler. Optional Thumbnail-Fallback |
 | Shop | `woocommerce`, `add-to-cart` | Nein – Abbruchkriterium, Nutzer warnen |
 | Login/Mitglieder | `wp-login`, `logged-in` | Nein |
-| Cookie-Banner | `cookie-notice`, `cookie-law-info`, `complianz`, `cmplz`, `borlabs`, `cookieyes`, `moove_gdpr`, `usercentrics`, `real-cookie-banner`, `rcb-` | Optik ja, Consent-Logik meist sinnlos. Achtung: Consent-Plugins laden oft das Tracking — wer den Banner strippt, entfernt beides |
+| Cookie-Banner | `cookie-notice`, `cookie-law-info`, `complianz`, `cmplz`, `borlabs`, `cookieyes`, `moove_gdpr`, `usercentrics`, `real-cookie-banner`, `rcb-`, `consent-id`, `webpackChunkrealCookieBanner_`, Plugin-Ordner mit Hash-Namen (`/wp-content/<32-hex>/dist/`) | Optik ja, Consent-Logik meist sinnlos. Achtung: das Wiederherstellen consent-blockierter Inhalte (Fallstricke §19) macht auch blockiertes **Tracking** wieder scharf — separat strippen |
 | Slider/Galerien | `revslider`, `flexslider`, `swiper`, `owl-carousel` | **Ja** – laufen clientseitig, kein Handlungsbedarf |
 | Infinite Scroll / Load More | `admin-ajax`, `load-more`, `infinite` | Nein – prüfen, ob Pagination-Links existieren |
 | Mehrsprachigkeit | `wpml`, `polylang`, `hreflang` | Ja, wenn alle Sprachversionen mitgecrawlt werden |
@@ -72,6 +72,11 @@ Inventarisiere dann **dynamische Elemente** – diese Suchmuster auf der Startse
 Schätze außerdem den Umfang: Sitemap versuchen (`curl -sL .../sitemap.xml` oder
 `.../wp-sitemap.xml`), sonst Navigation zählen. Bei erkennbar > 300 Seiten den Nutzer
 nach einer Eingrenzung fragen, bevor gecrawlt wird.
+
+Werkzeug-Warnung für die Inventur: Command Substitution (`$(...)`) liefert in
+Git Bash unter Windows teils **stillschweigend leere Ergebnisse** — ein Inventar
+meldet dann fälschlich „kein Cookie-Banner, kein Tracking". `grep -c` direkt
+auswerten oder das Grep-Tool verwenden, nie über `$(...)`-Zwischenvariablen.
 
 ## Phase 2: Nutzer-Checkpoint (Pflicht)
 
@@ -176,10 +181,19 @@ tilgen.
 **Wichtigste Regel: Niemals von Hand in den erzeugten HTML-Dateien editieren.**
 Jeder spätere `rewrite`-Lauf (etwa nach einem Nachcrawl) erzeugt alle Seiten aus
 dem Roh-HTML neu — Handänderungen sind dann kommentarlos weg. Stattdessen jede
-Nachbearbeitung als **idempotentes Node-Skript** schreiben (z. B.
-`postprocess.mjs` im Zielordner) und dieses nach **jedem** `rewrite` erneut
-ausführen. So bleibt die komplette Pipeline wiederholbar:
-`crawl → assets → rewrite → postprocess → check`.
+Nachbearbeitung als **idempotentes Node-Skript** sammeln (Konvention:
+`_tools/postprocess.mjs` im Zielordner, in der README dokumentiert) und nach
+**jedem** `rewrite` erneut ausführen. So bleibt die komplette Pipeline
+wiederholbar: `crawl → assets → rewrite → postprocess → check`.
+
+Bewährte Postprocess-Regeln:
+- **Versionsmarke einbetten** (z. B. HTML-Kommentar mit Zeitstempel): Browser
+  cachen auch lokale Dateien hartnäckig — ohne sichtbare Marke diagnostiziert
+  man Phantome einer alten Fassung.
+- **Fehler protokollieren statt verschlucken**: ein leerer `try/catch` versteckt
+  die Ursache (Praxisfall: „Swiper fehlt" wurde erst nach Logging sichtbar).
+- **Nachgerüstetes CSS/JS einbetten statt verlinken**: nachträglich verlinkte
+  Dateien in Unterordnern laden bei `file://` unzuverlässig.
 
 ## Phase 6: Verifikation
 
@@ -198,7 +212,16 @@ Seitenaufruf an — Seiten mit einzigartigen Widgets (Tabs, Karussells) brauchen
 eigene Bundles, die nur so auffallen. Interaktive Elemente auch **funktional**
 testen (Tab anklicken, Slider beobachten), nicht nur optisch.
 
-Drei Regeln aus der Praxis:
+**`file://` und HTTP sind zwei verschiedene Testumgebungen.** Öffnet der Nutzer
+die Kopie per Doppelklick, muss auch per `file://` getestet werden: CSS-Masken,
+Lazy-Loading und fetch-Aufrufe verhalten sich dort anders, und diese Fehler sind
+über HTTP prinzipiell unsichtbar (das Skript entschärft die bekannten Fälle
+automatisch — Details und Diagnose-Tipps in Fallstricke §21). Und: Meldet der
+Nutzer „Element ist da, aber unsichtbar", **früh einen Screenshot machen** —
+DOM-Metriken (`naturalWidth`, Position, `checkVisibility`) sind für Masken- und
+Filter-Effekte blind.
+
+Drei weitere Regeln aus der Praxis:
 
 - **Zuerst prüfen: Bleibt die Startseite auf sich selbst?** WPML-Sites leiten per
   Browser-Sprache auf absolute Live-URLs um — der Mirror „funktioniert", zeigt

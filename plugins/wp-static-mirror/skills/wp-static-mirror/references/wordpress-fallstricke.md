@@ -25,6 +25,7 @@ gezielt den passenden Abschnitt lesen.
 18. [WooCommerce-Shops](#woocommerce)
 19. [Consent-Content-Blocker (blockierte Embeds/Widgets)](#consent-blocker)
 20. [WPML: Browser-Language-Redirect auf die Live-Site](#wpml-redirect)
+21. [file://-Fallen: Masken, Lazy-Loading, fetch](#file-fallen)
 
 <a id="photon"></a>
 ## 1. Jetpack Photon-CDN (i0.wp.com)
@@ -262,9 +263,17 @@ Elementor lädt Widget-Handler **zur Laufzeit** nach (Dateien wie
 `nav-menu.<hash>.bundle.min.js`). Zwei Konsequenzen:
 
 1. Die Dateien stehen **nirgends als `src` im HTML** — der Crawler sieht sie
-   nicht. Sie fallen erst in der Browser-Verifikation als Netzwerk-Requests zur
-   Original-Domain auf. Lösung: URLs aus dem Netzwerk-Log kopieren und mit
-   `mirror.mjs add --out <ziel> <urls...>` nachladen, danach `rewrite` erneut.
+   nicht. `mirror.mjs` leitet sie inzwischen automatisch ab: Die Webpack-Runtimes
+   (`webpack.runtime.min.js`, `webpack-pro.runtime.min.js`) enthalten die
+   komplette Chunk-Karte im Klartext (Name + Hash), aus der die assets-Phase alle
+   Bundles vorab lädt; zusätzlich holt sie die Conditional-Stylesheets
+   (`assets/css/conditionals/` — ohne `dialog.min.css` erscheinen Popups als
+   normaler Seiteninhalt am Seitenende statt als Overlay) und die
+   Swiper-Bibliothek als Companion-Dateien. Was danach noch fehlt, per
+   Netzwerk-Log finden und mit `mirror.mjs add --out <ziel> <urls...>` nachladen,
+   danach `rewrite` erneut. Hinweis: Bindet eine Unterseite die Swiper-Bibliothek
+   gar nicht erst ein, obwohl Popup-Karussells im Markup stecken, muss das
+   `<script>`-Tag per Postprocess ergänzt werden.
 2. Die Basis-URL kommt aus einer Inline-JSON-Konfiguration
    (`elementorFrontendConfig.urls.assets`) mit **escaped Slashes**
    (`https:\/\/domain\/wp-content\/...`) — normale URL-Ersetzung matcht das
@@ -323,6 +332,17 @@ Consent-Plugin aussieht (cookie/consent/rcb/borlabs/cmplz/usercentrics/…).
 Bleibt der Banner dagegen drin, nichts anfassen — dann übernimmt das Plugin-JS
 die Wiederherstellung wie auf der Live-Site.
 
+Zwei Fallen beim Wiederherstellen:
+
+1. **Es macht auch blockiertes Tracking wieder scharf** (Praxisfall: Matomo lief
+   danach ungefragt). Tracking deshalb immer **zusätzlich** strippen
+   (`--strip "matomo,gtag,..."`) — die Checkpoint-Frage dazu ernst nehmen.
+2. **Das inline eingebettete Blocker-CSS bleibt zurück**
+   (`[consent-id]:not(.rcb-content-blocker) { opacity: 0 }`) und würde
+   betroffene Elemente dauerhaft ausblenden, weil kein Plugin-JS sie mehr
+   freigibt. `mirror.mjs` entfernt deshalb beim Wiederherstellen auch die
+   `consent-*`-Attribute selbst — dann matcht der Selektor nichts mehr.
+
 <a id="wpml-redirect"></a>
 ## 20. WPML: Browser-Language-Redirect auf die Live-Site
 
@@ -343,3 +363,36 @@ Live-Site an. Deshalb in der Verifikation immer zuerst `location.href` prüfen.
   (idempotent im postprocess-Skript, s. SKILL.md Phase 5).
 - Danach erneut testen: Startseite in **allen Sprachversionen** öffnen und
   prüfen, dass `location.href` lokal bleibt.
+
+<a id="file-fallen"></a>
+## 21. file://-Fallen: Masken, Lazy-Loading, fetch
+
+Öffnet der Nutzer die Kopie per Doppelklick (`file://`), gelten andere Regeln als
+über HTTP — Chrome behandelt dann **jede lokale Datei als fremde Herkunft**.
+Alle folgenden Fehler sind über einen HTTP-Server prinzipiell unsichtbar:
+
+- **CSS-Masken (der tückischste Fall)**: Elementor maskiert Bilder per
+  `mask-image: url(.../mask-shapes/circle.svg)`. Bei file:// verweigert Chrome
+  das Laden der Maskendatei — und eine leere Maske blendet das Element
+  **vollständig aus**. Unsichtbar für jede DOM-Messung: `naturalWidth > 0`,
+  Position/Größe korrekt, `checkVisibility()` meldet „sichtbar". Nur ein
+  Screenshot zeigt es. Fix: SVG-Referenzen in `mask-image`/`clip-path`/`filter`
+  als Daten-URI einbetten — macht `mirror.mjs` im CSS-Pass automatisch
+  (SVGs < 10 KB).
+- **`loading="lazy"`** löst bei file:// unzuverlässig aus: Bilder bleiben leer,
+  behalten aber ihre Layoutgröße aus `width`/`height` — sie wirken schlicht
+  verschwunden. Offline nützt Lazy-Loading ohnehin nichts; die rewrite-Phase
+  entfernt das Attribut generell.
+- **`fetch` ist bei file:// blockiert** (und statisch fehlen die Endpunkte
+  sowieso): Elementor-Loop-Widgets rufen `wp-json/elementor-pro/v1/refresh-loop`
+  auf; ein Fehlschlag kann die Widget-Initialisierung abbrechen. Die
+  rewrite-Phase injiziert einen fetch-Wrapper, der wp-json/admin-ajax-Aufrufe
+  mit einer leeren gültigen JSON-Antwort bedient.
+- **Nachgerüstetes CSS/JS einbetten statt verlinken** — nachträglich verlinkte
+  Dateien laden bei file:// unzuverlässig (s. SKILL.md Phase 5).
+
+Diagnose-Tipp: Eine eigenständige `_diagnose.html` im Zielordner, die nacheinander
+ein Bild, ein Stylesheet, ein nachgeladenes Skript und einen `fetch` testet,
+lokalisiert Umgebungsprobleme in Minuten („fetch blockiert, alles andere geht").
+Zusätzlich hilft eine sichtbare Versionsmarke gegen hartnäckigen Browser-Cache
+lokaler Dateien.
